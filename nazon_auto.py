@@ -28,11 +28,16 @@ def log(msg: str):
 
 
 def run_scan():
-    """Run the demo scan (logs new signals)."""
+    """Run the demo scan (logs new signals).
+
+    One position per symbol: if a paper trade is still open on a symbol, no
+    new entry is considered for it (same rule the backtester uses). The kill
+    switch gets REAL state rebuilt from the journal, not an empty default.
+    """
     from nazon.core.mt5_connector import MT5Connector
     from nazon.core.signal_engine import analyse
-    from nazon.core.kill_switch import DayState
     from nazon.journal import trade_logger as J
+    from nazon.journal.state import open_paper_trades, open_positions, rebuild_day_state
     from nazon import config
     from datetime import date
 
@@ -43,16 +48,9 @@ def run_scan():
 
     balance = nazon.get_balance()
     conn = J.connect(config.JOURNAL_DB)
-    today = date.today()
-    saved = J.load_day(conn, today)
-    if saved:
-        day = DayState(trading_day=today, starting_balance=saved["starting_balance"],
-                       realized_pnl=saved["realized_pnl"],
-                       consecutive_losses=saved["consecutive_losses"],
-                       open_trades=saved["open_trades"],
-                       halted_reason=saved["halted_reason"])
-    else:
-        day = DayState(trading_day=today, starting_balance=balance)
+    day = rebuild_day_state(conn, date.today(), balance, config.RISK_PCT)
+    log(f"STATE: open={day.open_trades} realized={day.realized_pnl:.2f} "
+        f"loss_streak={day.consecutive_losses} halted='{day.halted_reason}'")
 
     for symbol in ["XAUUSDm"]:
         df = nazon.get_candles(symbol)
@@ -63,17 +61,35 @@ def run_scan():
         if J.already_logged_candle(conn, symbol, candle_time):
             log(f"SCAN {symbol}: candle {candle_time} already logged — skipped.")
             continue
+
+        still_open = open_paper_trades(conn, symbol)
+        if still_open:
+            sid = J.log_signal(
+                conn, ts=datetime.now().isoformat(timespec="seconds"), symbol=symbol,
+                direction="none", confidence=None, regime=None, strategies="",
+                entry=None, stop=None, tp1=None, tp2=None, tp3=None, lots=None,
+                rr=None, approved=False,
+                reject_reason=f"position already open on {symbol} "
+                              f"(signal #{still_open[0]['id']}) — one at a time")
+            J.set_candle_time(conn, sid, candle_time)
+            log(f"SCAN {symbol}: position still open (signal #{still_open[0]['id']}) "
+                f"— no new entry.")
+            continue
+
         spread = nazon.get_spread(symbol)
         point = config.SYMBOLS[symbol]["point"]
         d1 = nazon.get_daily_candles(symbol, count=60)   # HTF Daily trend filter
         sig = analyse(symbol, df, spread_points=spread, point=point,
-                      balance=balance, open_positions=[], day_state=day, d1=d1)
+                      balance=balance, open_positions=open_positions(conn),
+                      day_state=day, d1=d1)
         sid = J.log_signal_obj(conn, sig)
         J.set_candle_time(conn, sid, candle_time)
+        if sig.approved:
+            day.open_trades += 1          # counts toward the max-open breaker
         log(f"SCAN {symbol}: logged {sig.status} {sig.direction} "
             f"(candle {candle_time}, spread {spread}).")
 
-    J.save_day(conn, day)
+    J.save_day(conn, day)                 # also persists any halt the gate set
     conn.close()
     nazon.disconnect()
 
@@ -98,12 +114,14 @@ def run_resolve():
 
 if __name__ == "__main__":
     log("--- NAZON auto run start ---")
-    try:
-        run_scan()
-    except Exception:
-        log("SCAN ERROR:\n" + traceback.format_exc())
+    # Resolve first: a trade that closed since the last run must free its
+    # slot and count toward today's P&L BEFORE the scan decides anything.
     try:
         run_resolve()
     except Exception:
         log("RESOLVE ERROR:\n" + traceback.format_exc())
+    try:
+        run_scan()
+    except Exception:
+        log("SCAN ERROR:\n" + traceback.format_exc())
     log("--- NAZON auto run end ---\n")
